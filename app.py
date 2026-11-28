@@ -4,10 +4,9 @@ import os
 import random
 import re
 import secrets
-from functools import wraps
 
 from flask import (
-    Flask, abort, flash, redirect, render_template, request, session,
+    Flask, abort, flash, make_response, redirect, render_template, request, session,
     url_for
 )
 from flask_login import (
@@ -26,24 +25,39 @@ app = Flask(__name__, instance_relative_config=True)
 def get_secret_key():
     configured = os.environ.get("SECRET_KEY")
     if configured:
+        if len(configured) < 32:
+            raise RuntimeError("SECRET_KEY must contain at least 32 characters.")
         return configured
     os.makedirs(app.instance_path, exist_ok=True)
     key_path = os.path.join(app.instance_path, "secret_key")
-    if not os.path.exists(key_path):
-        with open(key_path, "x", encoding="utf-8") as key_file:
+    try:
+        key_fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        with os.fdopen(key_fd, "w", encoding="utf-8") as key_file:
             key_file.write(secrets.token_urlsafe(48))
-        try:
-            os.chmod(key_path, 0o600)
-        except OSError:
-            pass
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError:
+        pass
     with open(key_path, "r", encoding="utf-8") as key_file:
-        return key_file.read().strip()
+        key = key_file.read().strip()
+    if len(key) < 32:
+        raise RuntimeError("The local instance secret key is missing or invalid.")
+    return key
 
 HTTPS_ONLY = os.environ.get("COOKIE_SESH_HTTPS", "0").lower() in {"1", "true", "yes"}
 TRUST_PROXY = os.environ.get("COOKIE_SESH_TRUST_PROXY", "0").lower() in {"1", "true", "yes"}
+TRUSTED_HOSTS = [
+    host.strip() for host in os.environ.get("COOKIE_SESH_TRUSTED_HOSTS", "").split(",")
+    if host.strip()
+] or ["localhost", "127.0.0.1"]
 
 app.config.update(
     SECRET_KEY=get_secret_key(),
+    DEBUG=False,
+    TRUSTED_HOSTS=TRUSTED_HOSTS,
     SQLALCHEMY_DATABASE_URI=os.environ.get(
         "DATABASE_URL", "sqlite:///" + os.path.join(app.instance_path, "cookie_sesh.db")
     ),
@@ -69,7 +83,7 @@ login_manager.login_view = "login"
 login_manager.session_protection = "strong"
 
 SESSION_LIFETIME = timedelta(hours=12)
-LOGIN_WINDOW = timedelta(minutes=15)
+LOGIN_WINDOW = timedelta(minutes=5)
 MAX_LOGIN_FAILURES = 5
 COMMON_PASSWORDS = {
     "password123!", "password123", "123456789012", "qwerty123456",
@@ -155,10 +169,8 @@ def valid_password(password):
 
 
 def create_session_record(user):
-    # Cookie Sesh v1 intentionally permits one active login per account.
-    LoginSession.query.filter_by(user_id=user.id, revoked=False).update(
-        {"revoked": True}, synchronize_session=False
-    )
+    # Each browser/device gets its own session record. Concurrent sessions are
+    # permitted because the retest report marks that finding as forgiven.
     raw_token = secrets.token_urlsafe(32)
     record = LoginSession(
         user_id=user.id,
@@ -222,12 +234,19 @@ def add_security_headers(response):
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    response.headers.pop("X-Powered-By", None)
-    response.headers.pop("Server", None)
+    # Prevent a browser or intermediary cache from restoring authenticated
+    # content after logout (the session-recycle retest specifically called this out).
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0, private"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    response.vary.add("Cookie")
+
+    # Remove technology-identifying headers if they are set at the app layer.
+    # The WSGI server and reverse proxy must also be configured; see deployment notes.
+    for header in ("X-Powered-By", "X-AspNet-Version", "X-Runtime", "Server"):
+        response.headers.pop(header, None)
     if HTTPS_ONLY and request.is_secure:
-        response.headers.setdefault(
-            "Strict-Transport-Security", "max-age=15552000"
-        )
+        response.headers["Strict-Transport-Security"] = "max-age=15552000"
     return response
 
 
@@ -240,6 +259,21 @@ def login_rate_limited(ip_hash, identity_hash):
             LoginAttempt.identity_hash == identity_hash,
         ),
     ).count() >= MAX_LOGIN_FAILURES
+
+
+def retry_after_seconds(ip_hash, identity_hash):
+    cutoff = datetime.utcnow() - LOGIN_WINDOW
+    oldest = LoginAttempt.query.filter(
+        LoginAttempt.attempted_at >= cutoff,
+        or_(
+            LoginAttempt.ip_hash == ip_hash,
+            LoginAttempt.identity_hash == identity_hash,
+        ),
+    ).order_by(LoginAttempt.attempted_at.asc()).first()
+    if oldest is None:
+        return int(LOGIN_WINDOW.total_seconds())
+    remaining = (oldest.attempted_at + LOGIN_WINDOW - datetime.utcnow()).total_seconds()
+    return max(1, int(remaining))
 
 
 def record_login_failure(ip_hash, identity_hash):
@@ -278,6 +312,7 @@ def register():
             user.set_password(password)
             db.session.add(user)
             db.session.commit()
+            session.clear()
             login_user(user)
             create_session_record(user)
             flash("Your account has been created.", "success")
@@ -296,17 +331,23 @@ def login():
         identity_hash = digest(identity.lower())
 
         if login_rate_limited(ip_hash, identity_hash):
-            response = render_template("login.html")
-            return response, 429
+            response = make_response(render_template(
+                "error.html", code=429,
+                message="Too many failed sign-in attempts. Please wait up to 5 minutes and try again."
+            ), 429)
+            response.headers["Retry-After"] = str(retry_after_seconds(ip_hash, identity_hash))
+            return response
 
         user = User.query.filter(
             (User.username == identity) | (User.email == identity.lower())
         ).first()
 
         if user and user.check_password(password):
-            # Revoke any previous active session for this account.
-            create_session_record(user)
+            # Clear pre-authentication state to rotate the signed session cookie.
+            # A separate server-side token is issued for this browser/device.
+            session.clear()
             login_user(user)
+            create_session_record(user)
             flash("Welcome back!", "success")
             if user.role == "admin":
                 return redirect(url_for("admin_dashboard"))
@@ -486,7 +527,12 @@ def not_found(_error):
 
 @app.errorhandler(429)
 def too_many_requests(_error):
-    return render_template("error.html", code=429, message="Too many login attempts. Please wait 15 minutes and try again."), 429
+    response = make_response(render_template(
+        "error.html", code=429,
+        message="Too many failed sign-in attempts. Please wait up to 5 minutes and try again."
+    ), 429)
+    response.headers["Retry-After"] = str(int(LOGIN_WINDOW.total_seconds()))
+    return response
 
 
 def initialise_database():
@@ -557,5 +603,12 @@ def create_admin_command():
 
 if __name__ == "__main__":
     initialise_database()
-    # Debug is deliberately disabled in v1. Use a production WSGI server for deployment.
-    app.run(debug=False)
+    # Do not use Flask/Werkzeug's development server for the v1 run command.
+    # Waitress is the included WSGI server; TLS should terminate at the HTTPS proxy.
+    from waitress import serve
+    serve(
+        app,
+        host=os.environ.get("COOKIE_SESH_BIND", "127.0.0.1"),
+        port=int(os.environ.get("PORT", "5000")),
+        ident="",
+    )
