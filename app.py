@@ -17,6 +17,7 @@ from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import or_
 from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import generate_password_hash, check_password_hash
+from urllib.parse import urlsplit
 
 app = Flask(__name__, instance_relative_config=True)
 
@@ -54,6 +55,50 @@ TRUSTED_HOSTS = [
     if host.strip()
 ] or ["localhost", "127.0.0.1"]
 
+
+def normalise_origin(value):
+    """Return a canonical scheme/host/port origin, or None for invalid input."""
+    try:
+        parsed = urlsplit(value)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"http", "https"} or not parsed.hostname:
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+
+    hostname = parsed.hostname.lower()
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+
+    # Treat explicit default ports as equivalent to omitted default ports.
+    if port is not None and not (scheme == "http" and port == 80) and not (
+        scheme == "https" and port == 443
+    ):
+        hostname = f"{hostname}:{port}"
+
+    return f"{scheme}://{hostname}"
+
+
+# HTTPS terminates at Caddy, so Flask's local upstream connection may still
+# be HTTP. Compare POST origins against the configured public origin instead
+# of request.host_url, which would otherwise appear as http://localhost.
+PUBLIC_ORIGIN_SETTING = os.environ.get("COOKIE_SESH_PUBLIC_ORIGIN", "").strip()
+if HTTPS_ONLY and not PUBLIC_ORIGIN_SETTING:
+    PUBLIC_ORIGIN_SETTING = "https://localhost"
+
+if PUBLIC_ORIGIN_SETTING:
+    configured_origin_parts = urlsplit(PUBLIC_ORIGIN_SETTING)
+    if configured_origin_parts.path not in {"", "/"} or configured_origin_parts.query or configured_origin_parts.fragment:
+        raise RuntimeError("COOKIE_SESH_PUBLIC_ORIGIN must contain only scheme and host, e.g. https://localhost")
+    PUBLIC_ORIGIN = normalise_origin(PUBLIC_ORIGIN_SETTING)
+    if PUBLIC_ORIGIN is None:
+        raise RuntimeError("COOKIE_SESH_PUBLIC_ORIGIN must be a valid http:// or https:// origin")
+else:
+    PUBLIC_ORIGIN = None
+
 app.config.update(
     SECRET_KEY=get_secret_key(),
     DEBUG=False,
@@ -73,7 +118,8 @@ app.config.update(
 )
 os.makedirs(app.instance_path, exist_ok=True)
 
-# Only enable ProxyFix when deployed behind a proxy you control and configure.
+# Enable only when the app is behind the trusted local Caddy reverse proxy.
+# Caddy must set/forward X-Forwarded-Proto and X-Forwarded-Host.
 if TRUST_PROXY:
     app.wsgi_app = ProxyFix(app.wsgi_app, x_proto=1, x_host=1)
 
@@ -206,16 +252,16 @@ def admin_required():
 
 @app.before_request
 def enforce_https_and_same_origin_posts():
-
     # Templates are intentionally unchanged, so use an Origin/Referer same-origin
     # check for browser form submissions as a CSRF defence-in-depth measure.
     if request.method == "POST":
-        source = request.headers.get("Origin")
-        if not source:
-            source = request.headers.get("Referer")
+        source = request.headers.get("Origin") or request.headers.get("Referer")
         if source:
-            expected = request.host_url.rstrip("/")
-            if source.rstrip("/") != expected and not source.startswith(expected + "/"):
+            # Behind Caddy, request.host_url can reflect the internal HTTP hop.
+            # PUBLIC_ORIGIN is the browser-facing origin (https://localhost by
+            # default when COOKIE_SESH_HTTPS=1).
+            expected = PUBLIC_ORIGIN or normalise_origin(request.host_url)
+            if normalise_origin(source) != expected:
                 abort(400)
 
 

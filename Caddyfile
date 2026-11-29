@@ -1,11 +1,17 @@
 localhost {
     tls internal
 
+    # Remove Caddy's Via response header
+    header {
+        -Via
+    }
+
+    # Also remove it from error responses
+    handle_errors {
+        header -Via
+    }
+
     reverse_proxy 127.0.0.1:5000 {
-        handle_response {
-            header -Via
-            copy_response
-        }
+        header_up X-Forwarded-Proto https
     }
 }
-

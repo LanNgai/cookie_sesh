@@ -1,0 +1,18 @@
+V2 Changes
+
+The HTTPS works with a Caddyfile config which is used to bind localhost to https.
+
+
+
+Instructions to run are as follows:
+
+
+#Run Caddyfile in venv or outside of venv
+	caddy run
+
+#In separate terminal run app
+	python3 app.py
+
+
+I have validated the CSP headers.
+	script-src'self' is classified as a warning header as this is vulnerable only if we use user uploaded files which our app does not have. (Or at least doesn't seem to from my testing)
