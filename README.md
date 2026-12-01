@@ -85,3 +85,17 @@ The test suite covers headers/cache behaviour, cookie flags, logout replay, conc
 Do not mark any retest item as verified until your group runs the test against this exact build and captures genuine evidence.
 
 For a non-local deployment, set `COOKIE_SESH_TRUSTED_HOSTS` to a comma-separated list of the exact allowed hostnames (for example `app.example.com`). The default allow-list is only `localhost` and `127.0.0.1`.
+
+## Running Cookie Sesh v2
+
+### Caddy
+```
+brew install caddy
+winget install -e --id CaddyServer
+
+caddy run
+```
+
+```
+COOKIE_SESH_HTTPS=1 COOKIE_SESH_TRUST_PROXY=1 COOKIE_SESH_TRUSTED_HOSTS=localhost COOKIE_SESH_BIND=127.0.0.1 python3 app.py
+```
